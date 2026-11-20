@@ -69,20 +69,24 @@
     }
 
     // 日付ヘッダー行から休日日付のセットを構築
-    function buildHolidaySet() {
-        const holidays = new Set();
+    // legalHolidays（法休）: 過去集計・残り日数の両方から除外
+    // designatedHolidays（所休）: 残り日数のみ除外、過去の実労働時間には算入
+    function buildHolidaySets() {
+        const legalHolidays = new Set();
+        const designatedHolidays = new Set();
         const rows = document.querySelectorAll('.timeline-table__row');
         rows.forEach(row => {
             if (row.querySelector('[data-test-id]')) return;
-            const text = row.textContent.trim();
-            if (text.includes('法休') || text.includes('所休')) {
-                const match = text.match(/(\d{2})\/(\d{2})/);
-                if (match) {
-                    holidays.add(`${match[1]}-${match[2]}`);
-                }
+            const match = row.textContent.trim().match(/(\d{2})\/(\d{2})/);
+            if (!match) return;
+            const monthDay = `${match[1]}-${match[2]}`;
+            if (row.querySelector('.date-type-legal_holiday')) {
+                legalHolidays.add(monthDay);
+            } else if (row.querySelector('.date-type-excess_statutory_holiday')) {
+                designatedHolidays.add(monthDay);
             }
         });
-        return holidays;
+        return { legalHolidays, designatedHolidays };
     }
 
     // 今日の日付を取得（YYYY-MM-DD形式）
@@ -120,17 +124,43 @@
             return;
         }
 
+        // 終日の休暇（年休・パパ育休）の日数をカウントして所定労働時間から差し引く
+        // ラクローは休暇を所定労働時間に反映しないため、スクリプト側で補正する必要がある
+        // .attendance__title が対象の休暇名の行をカウント（申請時点で表示されるため承認前でも機能する）
+        const STANDARD_WORK_MINUTES = 8 * 60;
+        const FULL_DAY_LEAVE_TITLES = ['年休', 'パパ育休'];
+        const leaveDaysByTitle = {};
+        let leaveDays = 0;
+        const rows_all = document.querySelectorAll('.timeline-table__row');
+        rows_all.forEach(row => {
+            const titleEl = row.querySelector('.attendance__title');
+            if (!titleEl) return;
+            const title = titleEl.textContent.trim();
+            if (FULL_DAY_LEAVE_TITLES.includes(title)) {
+                leaveDays++;
+                leaveDaysByTitle[title] = (leaveDaysByTitle[title] || 0) + 1;
+            }
+        });
+        if (leaveDays > 0) {
+            const leaveMinutes = leaveDays * STANDARD_WORK_MINUTES;
+            scheduledMinutes -= leaveMinutes;
+            const breakdown = Object.entries(leaveDaysByTitle).map(([t, n]) => `${t} ${n}日`).join(', ');
+            console.log('[rakuro-flex-hours] 休暇日数:', leaveDays, '(', minutesToTime(leaveMinutes), ')', breakdown);
+            console.log('[rakuro-flex-hours] 補正後の所定労働時間:', minutesToTime(scheduledMinutes));
+        }
+
         // 今日の日付を取得
         const today = getTodayString();
         console.log('[rakuro-flex-hours] 今日の日付:', today);
 
-        const holidaySet = buildHolidaySet();
+        const { legalHolidays, designatedHolidays } = buildHolidaySets();
 
         // テーブルの各行から労働時間を取得
         const rows = document.querySelectorAll('.timeline-table__row');
         let totalWorkedMinutes = 0;
-        let daysUntilToday = 0;
+        let workedDays = 0;
         let remainingDays = 0;
+        let todayCountedAsRemaining = false;
         const todayDate = parseDate(today);
 
         rows.forEach(row => {
@@ -142,34 +172,48 @@
 
             const rowDate = parseDate(dateStr);
             const monthDay = dateStr.substring(5).replace('-', '-');
-            const isHoliday = holidaySet.has(monthDay);
+            const isLegalHoliday = legalHolidays.has(monthDay);
+            const isDesignatedHoliday = designatedHolidays.has(monthDay);
 
             const breakTimeElement = row.querySelector('.td-break-time__value');
             if (!breakTimeElement) return;
 
             const breakTimeText = breakTimeElement.textContent.trim();
             const [workTime] = breakTimeText.split('/').map(s => s.trim());
+            const workMinutes = timeToMinutes(workTime);
 
             if (rowDate < todayDate) {
-                if (!isHoliday) {
-                    const minutes = timeToMinutes(workTime);
-                    totalWorkedMinutes += minutes;
-                    daysUntilToday++;
+                if (!isLegalHoliday) {
+                    // 所休（所定休日）の出勤も実労働時間に算入する
+                    totalWorkedMinutes += workMinutes;
+                    workedDays++;
                 }
             } else if (rowDate.getTime() === todayDate.getTime()) {
-                console.log('[rakuro-flex-hours] 今日の労働時間（参考）:', workTime);
-                if (!isHoliday) {
-                    remainingDays++;
+                // 今日の労働時間が入力済み（>0）なら、確保済みとして算入し、残り日数からは除外
+                // 未入力（=0）なら、今日を残り日数にカウントして必要時間を配分する
+                if (workMinutes > 0) {
+                    if (!isLegalHoliday) {
+                        totalWorkedMinutes += workMinutes;
+                        workedDays++;
+                        console.log('[rakuro-flex-hours] 今日の労働時間（入力済みのため算入）:', workTime);
+                    } else {
+                        console.log('[rakuro-flex-hours] 今日の労働時間（法休のため除外）:', workTime);
+                    }
+                } else {
+                    if (!isLegalHoliday && !isDesignatedHoliday) {
+                        remainingDays++;
+                        todayCountedAsRemaining = true;
+                    }
                 }
             } else {
-                if (!isHoliday) {
+                if (!isLegalHoliday && !isDesignatedHoliday) {
                     remainingDays++;
                 }
             }
         });
 
-        console.log('[rakuro-flex-hours] 昨日までの労働時間:', minutesToTime(totalWorkedMinutes));
-        console.log('[rakuro-flex-hours] 昨日までの営業日数:', daysUntilToday);
+        console.log('[rakuro-flex-hours] 集計済み労働時間:', minutesToTime(totalWorkedMinutes));
+        console.log('[rakuro-flex-hours] 集計済み営業日数:', workedDays);
         console.log('[rakuro-flex-hours] 残りの営業日数:', remainingDays);
 
         // 今後1日あたりの必要労働時間を計算
@@ -203,21 +247,33 @@
             const rowDate = parseDate(dateStr);
             const breakTimeCell = row.querySelector('.td.td-break-time');
             const monthDay = dateStr.substring(5).replace('-', '-');
-            const isHoliday = holidaySet.has(monthDay);
+            const isLegalHoliday = legalHolidays.has(monthDay);
+            const isDesignatedHoliday = designatedHolidays.has(monthDay);
 
             if (breakTimeCell && !row.querySelector('.td-required-time')) {
                 const requiredCell = document.createElement('div');
                 requiredCell.className = 'td td-required-time px-2 overflow-hidden';
                 requiredCell.setAttribute('data-v-d60458cb', '');
-                
-                // 今日以降かつ営業日の場合のみ必要労働時間を表示
-                if (rowDate >= todayDate && !isHoliday) {
+
+                const isToday = rowDate.getTime() === todayDate.getTime();
+                // 今日: 未入力で残り日数に算入されている場合のみ必要労働時間を表示
+                // 明日以降: 営業日のみ必要労働時間を表示
+                // それ以外（過去・法休・所休・今日入力済み）は "-" を表示
+                let showRequired;
+                if (isToday) {
+                    showRequired = todayCountedAsRemaining;
+                } else if (rowDate > todayDate) {
+                    showRequired = !isLegalHoliday && !isDesignatedHoliday;
+                } else {
+                    showRequired = false;
+                }
+
+                if (showRequired) {
                     requiredCell.innerHTML = `<div class="text-center text-nowrap">${requiredTimeStr}</div>`;
                 } else {
-                    // 昨日以前、または土日祝日の場合は "-" を表示
                     requiredCell.innerHTML = '<div class="text-center text-nowrap">-</div>';
                 }
-                
+
                 breakTimeCell.parentNode.insertBefore(requiredCell, breakTimeCell.nextSibling);
             }
         });
