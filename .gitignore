@@ -1,1 +1,8 @@
 .playwright-mcp/
+
+# 実ページ ID が埋め込まれる生成物（公開しない）
+notion-clean-page-controls/bookmarklet.txt
+
+# 動作確認用のスクリーンショット
+/*.png
+.DS_Store
