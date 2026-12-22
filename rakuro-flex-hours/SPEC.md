@@ -27,7 +27,8 @@
 - **今日（労働時間が未入力＆営業日）**: 計算した必要労働時間（例: `7:30`）
 - **今日（労働時間が入力済み）**: `-` を表示（既に確保済みのため）
 - **明日以降の営業日**: 計算した必要労働時間
-- **昨日以前の行 / 法休 / 所休**: `-` を表示
+- **昨日以前の行 / 法休 / 所休 / 終日休暇の日**: `-` を表示
+- **時間休・半休の日**: 営業日として扱い、必要労働時間を表示する
 - **規定時間超過の場合**: `0:00` を表示
 
 #### 表示形式
@@ -48,10 +49,13 @@
 1. **所定労働時間の取得と休暇補正**
    - ページ内の「所定労働時間:」というテキストを含む要素から抽出
    - 形式: `HH:MM`（例: `168:00`）
-   - ラクローは終日の休暇（年休・パパ育休）を所定労働時間に反映しないため、
-     休暇の日数 × 8時間を所定労働時間から差し引いて補正する（数え方は 6.2）
+   - ラクローは休暇を所定労働時間に反映しないため、休暇の時間を所定労働時間から差し引いて補正する（見分け方は 6.2）
+     - 終日休暇: 1日につき 8時間
+     - 半休: 1回につき 4時間
+     - 時間休: 表示名の括弧内の時間数（「(5h)」なら 5時間）
    - 例: 所定 168:00、年休 1日 → 補正後 160:00
    - 例: 所定 152:00、年休 1日、パパ育休 5日 → 補正後 104:00
+   - 例: 所定 184:00、年休 1日、特別休暇（その他） 3日、時間休 5時間 → 補正後 147:00
 
 2. **集計済み実労働時間の計算**
    - テーブルの各行から日付と「労働 / 休憩」の値を取得
@@ -63,6 +67,8 @@
 3. **残りの営業日数のカウント**
    - 今日以降の営業日数をカウントするが、以下を除外:
      - 法休・所休（通常は働かない曜日のため）
+     - 終日休暇の日（所定から 8時間を引いたので、配分先には数えない）
+   - 時間休・半休の日は除外しない（休暇の時間だけ所定から引き、残りはその日に働く前提）
      - **今日: 労働時間が入力済み（>0）の場合は除外**（既に確保済みのため、配分対象は明日以降のみ）
 
 4. **必要時間の計算**
@@ -78,7 +84,16 @@
 - 残り日数 = 明日以降の営業日数（今日は除外）
 - 1日あたり = (144:00 − 98:37) / 残り日数
 
-### 3.4 エッジケース
+### 3.4 休暇がある月の例
+
+所定 184:00、12/21 に時間休 5時間、12/28 が年休、12/29〜31 が特別休暇（その他）、集計済み 130:55、今日が 12/22（入力済み）の場合
+
+- 補正後の所定 = 184:00 − 4日 × 8:00 − 5:00 = 147:00
+- 残り日数 = 12/23・24・25 の 3日（12/26・27 は休日、12/28〜31 は終日休暇のため除外）
+- 1日あたり = (147:00 − 130:55) / 3 = 5:22
+- 12/28〜31 の行は `-`
+
+### 3.5 エッジケース
 
 - **残り日数が0の場合**: 0:00 を表示
 - **既に規定時間を超過している場合**: 0:00 を表示
@@ -91,7 +106,7 @@
 // ==UserScript==
 // @name         rakuro-flex-hours
 // @description  ラクローの勤怠画面に今後1日あたりの必要労働時間を表示
-// @version      2026-03-01
+// @version      2026-12-22
 // @match        *://*.raku-ro.com/*
 // @require      file:///{リポジトリのパス}/rakuro-flex-hours/script.js
 // @grant        none
@@ -127,11 +142,21 @@
 - `designatedHolidays`（所休）: 残り日数のみ除外、過去の実労働時間には算入
 - CSSクラス `date-type-legal_holiday` / `date-type-excess_statutory_holiday` で判別
 
-#### `addRequiredWorkingHours()`
-- メイン処理：必要労働時間を計算し、テーブルに追加
+#### `classifyLeave(title)`
+- 勤怠申請の表示名から、休暇の種類（終日 / 半休 / 時間休 / 読み取れない / 休暇ではない）と、所定から引く分数を返す
 
-#### `waitForElement(selector, callback, maxAttempts)`
-- DOMの読み込み完了を待つヘルパー関数
+#### `readScheduledMinutes()`
+- ページから所定労働時間を分で取得
+
+#### `addRequiredWorkingHours()`
+- メイン処理：必要労働時間を計算し、列を今の値に合わせる
+- 何度呼んでもよい。列が無ければ足し、あれば値が変わったセルだけ書き換える
+
+#### `scheduleRun()`
+- 再計算の予約。続けて呼ばれても、最後の呼び出しから 300ms 後に 1 回だけ実行する
+
+#### `logOnce(lines)`
+- 計算結果のログを出す。直前と同じ内容なら出さない
 
 ### 5.3 DOM操作
 
@@ -144,19 +169,30 @@ requiredHeader.innerHTML = '<span data-v-dc39b466="">必要労働時間</span>';
 headerBreakTime.parentNode.insertBefore(requiredHeader, headerBreakTime.nextSibling);
 ```
 
-#### データセルの追加
+#### データセルの追加と更新
 ```javascript
-const requiredCell = document.createElement('div');
-requiredCell.className = 'td td-required-time px-2';
-requiredCell.setAttribute('data-v-d60458cb', '');
-requiredCell.innerHTML = `<div class="text-center text-nowrap">${requiredTimeStr}</div>`;
-breakTimeCell.parentNode.insertBefore(requiredCell, breakTimeCell.nextSibling);
+let valueEl = row.querySelector('.td-required-time > div');
+if (!valueEl) {
+    const requiredCell = document.createElement('div');
+    requiredCell.className = 'td td-required-time px-2 overflow-hidden';
+    requiredCell.setAttribute('data-v-d60458cb', '');
+    valueEl = document.createElement('div');
+    valueEl.className = 'text-center text-nowrap';
+    requiredCell.appendChild(valueEl);
+    breakTimeCell.parentNode.insertBefore(requiredCell, breakTimeCell.nextSibling);
+}
+if (valueEl.textContent !== text) valueEl.textContent = text;
 ```
 
-### 5.4 SPA対応
+### 5.4 再計算（SPA対応を含む）
 
-- `MutationObserver` を使用してページ遷移を検知
-- URL変更時に自動で再実行
+- `MutationObserver` で `document.body` 以下の変化（要素の増減・文字の変化）を監視し、変化があれば `scheduleRun()` で再計算する
+- 次のどれも DOM の変化として拾う
+  - 初回の描画待ち
+  - 月の切り替え（SPA 遷移）
+  - ページを開いたまま、ラクロー側で労働時間や勤怠申請を直したとき
+  - ラクローが行を描き直して、追加した列が消えたとき
+- セルは値が変わったときだけ書き換える。スクリプト自身の書き換えも監視に掛かるが、2 回目は書き換えが起きないのでそこで止まる
 
 ## 6. データ取得方法
 
@@ -170,17 +206,27 @@ breakTimeCell.parentNode.insertBefore(requiredCell, breakTimeCell.nextSibling);
 168:00
 ```
 
-### 6.2 休暇日数（年休・パパ育休）
+### 6.2 休暇（終日・半休・時間休）
 
-**セレクタ**: `.timeline-table__row` 内の `.attendance__title` のテキストが「年休」または「パパ育休」の行をカウント
+**セレクタ**: `.timeline-table__row` 内の `.attendance__title` のテキスト（勤怠申請の表示名）
 
-**対象の休暇名**: スクリプト内の `FULL_DAY_LEAVE_TITLES` に列挙する。ほかの終日休暇を使うときは、ここに表示名を足す
+**見分け方**（上から順に当てはめる）
+
+| 種類 | 条件 | 所定から引く時間 | 残りの営業日 |
+|:---|:---|:---|:---|
+| 時間休 | 表示名の末尾が `(5h)` の形（例: `子の看護等休暇（有給） (5h)`） | 括弧内の時間数 | 数える |
+| 半休 | 休暇名を含み、かつ `午前` `午後` `半休` `半日` `(前)` `(後)` `(半)` `(AM)` `(PM)` のどれかを含む | 4時間 | 数える |
+| 終日休暇 | `FULL_DAY_LEAVE_TITLES`（`年休` `パパ育休`）と一致、または `休暇` `休業` `育休` を含む（例: `特別休暇（その他）` `出産休暇`） | 8時間 | 数えない |
+| 読み取れない | `2 件`（1日に複数の申請がある日）、または休暇名を含むのに上のどれにも当たらない | 引かない | 数える |
+| 休暇ではない | 上のどれでもない（`休出` `代休` `欠勤` など） | 引かない | 数える |
+
+- 時間休の形式は、ラクローの画面のコードと実データで確認した。ラクローは時間休の表示名を「名前 + ` (時間数h)`」で組み立てる
+- 半休の表示名は実データが無く、上の条件は推測。当たらなかった場合は「読み取れない」になり、警告が出る
+- 「読み取れない」日があると、`console.warn` で日付と表示名を出す。所定からは引かない
 
 **検出タイミング**: 申請時点で `.attendance__title` に休暇名が表示されるため、承認前でも機能する
 
-**計算**: 休暇日数 × 8時間（標準労働時間）を所定労働時間から差し引く
-
-**用途**: 休暇の日は労働/休憩カラムが0:00のままで、所定労働時間も減らない（年休は、ラクローが超過計算側で「標準労働時間分働いたとみなす」処理をしている）。スクリプト側で所定から休暇分を引くことで正しい必要時間を算出する。
+**用途**: 休暇の日は労働/休憩カラムが増えず、所定労働時間も減らない。ラクローは承認済みの有給の休暇を「自己申告」の合計に 8時間として足すが（年休・特別休暇（その他）・出産休暇で確認）、申請中の休暇と無給の休暇（パパ育休）は足さない。スクリプトは申請中・無給も含めて所定から引くことで、実際に働く必要がある時間を出す。
 
 ### 6.3 日付
 
@@ -233,17 +279,18 @@ breakTimeCell.parentNode.insertBefore(requiredCell, breakTimeCell.nextSibling);
 スクリプトは以下のログを出力：
 
 - `[rakuro-flex-hours] スクリプト開始`
-- `[rakuro-flex-hours] メイン処理開始`
 - `[rakuro-flex-hours] 所定労働時間: XX:XX`
-- `[rakuro-flex-hours] 休暇日数: N ( XX:XX ) 年休 N日, パパ育休 N日`（休暇がある場合）
+- `[rakuro-flex-hours] 休暇: XX:XX （年休（終日） N日, 子の看護等休暇（有給） (5h)（時間休） N日）`（休暇がある場合）
 - `[rakuro-flex-hours] 補正後の所定労働時間: XX:XX`（休暇がある場合）
+- `[rakuro-flex-hours] 休暇の種類を読み取れず、所定から引いていない日があります: ...`（該当する日がある場合。警告として出る）
 - `[rakuro-flex-hours] 今日の日付: YYYY-MM-DD`
 - `[rakuro-flex-hours] 今日の労働時間（入力済みのため算入）: XX:XX`（今日に労働時間が入力済みの場合）
 - `[rakuro-flex-hours] 集計済み労働時間: XX:XX`
 - `[rakuro-flex-hours] 集計済み営業日数: N`
 - `[rakuro-flex-hours] 残りの営業日数: N`
 - `[rakuro-flex-hours] 今後1日あたりの必要労働時間: XX:XX`
-- `[rakuro-flex-hours] 完了`
+
+計算結果のログは、結果が変わったときだけ出る（再計算のたびには出ない）。
 
 ### 8.2 デバッグ方法
 
@@ -255,7 +302,8 @@ breakTimeCell.parentNode.insertBefore(requiredCell, breakTimeCell.nextSibling);
 
 ### 9.1 現在の制約
 
-- 休暇日数は `.attendance__title` から検出するため申請時点で反映されるが、申請が取り消された場合は手動リロードが必要
+- 休暇は `.attendance__title` の表示名から見分けるため、半休と、1日に複数の申請がある日（`2 件` と表示される）は正しく読み取れないことがある（6.2）
+- 代休・振休は休暇として扱わない（所定から引かず、残りの営業日に数える）
 - 所定労働時間はページから取得するため、手動で設定できない
 - 今日の日付はクライアントの時刻に依存する
 
